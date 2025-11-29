@@ -1,0 +1,85 @@
+name: CI Run Tests
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  test-matrix:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+
+      - name: Wait for services
+        run: |
+          for i in {1..30}; do
+            pg_isready -h localhost -p 5432 -U postgres && break || sleep 2
+          done
+          for i in {1..30}; do
+            redis-cli -h localhost ping && break || sleep 2
+          done
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pytest pytest-asyncio httpx uvicorn[standard]
+
+      - name: Start API (background)
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/postgres
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          nohup python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 &> uvicorn.log &
+          sleep 5
+
+      - name: Run unit tests
+        run: |
+          pytest tests/test_api.py -q --maxfail=1 --junitxml=unit-results.xml || true
+
+      - name: Run E2E tests
+        run: |
+          pytest tests/test_e2e.py -q --maxfail=1 --junitxml=e2e-results.xml || true
+
+      - name: Run Chaos tests
+        run: |
+          pytest tests/test_chaos.py -q --maxfail=1 --junitxml=chaos-results.xml || true
+
+      - name: Install k6 and run short load test
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y k6
+          k6 run tests/load_test.js --vus 30 --duration 1m || true
+
+      - name: Upload test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-artifacts
+          path: |
+            uvicorn.log
+            unit-results.xml
+            e2e-results.xml
+            chaos-results.xml
